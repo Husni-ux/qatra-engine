@@ -37,6 +37,8 @@ public class ArabicLoginPageTest extends QatraBaseTest {
                       window.addEventListener('load', function () {
                         setTimeout(function () {
                           document.getElementById('overlay').style.display = 'none';
+                          document.getElementById('overlay').removeAttribute('aria-busy');
+                          document.getElementById('overlay').classList.remove('loading');
                           const title = document.getElementById('login-title');
                           title.textContent = 'تسجيل الدخول';
                           title.setAttribute('dir', 'rtl');
