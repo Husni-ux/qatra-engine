@@ -1,13 +1,13 @@
 ---
 name: qatra-generate-test
-description: Generate a dry-run plan for QATRA Java tests and Page Objects from application source code. Infers page structure, proposes QatraLocator strategies using the real qatra-web API with Arabic/RTL-aware fallbacks, surfaces edge cases, evaluates locator quality when tooling permits, and infers existing QATRA environment profiles. Phase 4.y.1 is planning-only and does not write test or Page Object source files.
+description: Generate QATRA Java Page Objects and test classes from application source code using a plan-first workflow. Infers page structure and environment profiles, proposes real QatraLocator chains with Arabic/RTL-aware fallbacks, surfaces edge-case candidates, and executes QATRA's Locator Quality Advisor before generation when tooling permits. Phase 4.y.4 supports single-page generation after explicit plan approval; Phase 4.y.5 validation is not yet implemented.
 ---
 
-# qatra-generate-test — Phase 4.y.1
+# qatra-generate-test — Phase 4.y.4
 
-Use this skill when the user wants QATRA tests or Page Objects generated from application source code and the current implementation phase is **4.y.1**.
+Use this skill when the user wants QATRA tests or Page Objects generated from application source code.
 
-This phase is a **dry-run planner only**. Analyze the repository deeply and produce a concrete generation plan, but do **not** create or modify Page Object classes, test classes, application source, locator attributes, or QATRA configuration files.
+Phase 4.y.4 is **cumulative**: it keeps the Phase 4.y.1 analysis/checkpoint, Phase 4.y.2 single-page generation, and Phase 4.y.3 edge-case surfacing, then adds an executable Locator Quality Advisor bridge for auto-flagging unstable locator plans.
 
 ## Operating principles
 
@@ -15,9 +15,12 @@ This phase is a **dry-run planner only**. Analyze the repository deeply and prod
 - Read the target application source and the repository's existing QATRA tests/configuration before proposing anything.
 - Match the repository's actual test framework, package structure, naming conventions, browser setup, Page Object style, and environment configuration. Do not introduce a new convention when an existing one is discoverable.
 - Never invent a QATRA API. Use only the real `QatraLocator` methods documented in this skill unless the target repository contains a newer compatible API that you verify directly from source.
-- Do not silently fall back to brittle XPath. If no stable or semantic signal exists, surface a developer action item such as **needs stable `data-testid`**.
+- Do not silently fall back to brittle XPath. If no stable or semantic signal exists, surface **NEEDS STABLE `data-testid`** and preserve a visible TODO in generated code.
 - Treat edge cases as candidates for user selection, not as automatically approved test scope.
-- Stop after the proposed plan. Phase 4.y.2 is responsible for actual Page Object and test generation.
+- Always present Step 3 as the **pre-generation checkpoint** and wait for explicit user approval before writing Page Object/test source.
+- After approval, generate only the approved single-page scope. Do not silently add edge cases, application markup changes, or configuration changes.
+- Run the real proactive locator advisor through the Phase 4.y.4 bridge when execution is available; use advisor-rule inference only as an explicit fallback when it is not.
+- Phase 4.y.5 owns the future `qatra check`-equivalent compile/locator validation gate. Until then, never claim compile/test success unless the actual build/test command was run successfully.
 
 ## Step 0 — Establish repository context
 
@@ -292,7 +295,7 @@ If those are the only apparent options, flag the element as **needs stable `data
 
 ## Locator quality advisor integration
 
-The real facade exposes:
+The real facade remains the source of truth:
 
 ```java
 LocatorQualityAdvisor.analyzeProactively(By locator)
@@ -329,18 +332,95 @@ Known proactive issue codes include:
 - `NO_BUSINESS_SIGNAL`
 - `WEAK_FALLBACK`
 
+### Phase 4.y.4 executable advisor bridge
+
+QATRA now exposes the development-time bridge:
+
+```java
+io.github.qatra.web.locators.advisor.QatraGenerateTestAdvisorBridge
+```
+
+The bridge is intentionally constrained: it accepts JSON describing a Selenium primary locator plus an **ordered list of real `QatraLocator.Builder` operations**. It constructs the actual `QatraLocator`, calls `LocatorQualityAdvisor.analyzeProactively(locator)`, and writes machine-readable JSON. It does not evaluate arbitrary Java source and does not reimplement the advisor scoring rules.
+
+Because operations are applied in order, the analyzed fallback order matches the proposed generated builder chain. Unknown builder method names fail loudly. The bridge also rejects a spec that redundantly combines `semanticArabicAction(action)` / `expectedArabicAction(action)` with `fallbackArabicAction(action)` or `fallbackArabicActionContains(action)` for the same normalized action.
+
+A locator spec has this shape:
+
+```json
+{
+  "primary": {"type": "id", "value": "login"},
+  "operations": [
+    {"method": "named", "args": ["Login button"]},
+    {"method": "expectedRole", "args": ["button"]},
+    {"method": "expectedArabicText", "args": ["دخول"]},
+    {"method": "expectedAccessibleName", "args": ["دخول"]},
+    {"method": "fallbackRoleAndAccessibleName", "args": ["button", "دخول"]},
+    {"method": "semanticArabicAction", "args": ["login"]}
+  ]
+}
+```
+
+Supported primary/nested Selenium locator types are:
+
+```text
+id, css/cssSelector, xpath, name, class/className,
+tag/tagName, linkText, partialLinkText
+```
+
+For the overloaded builder methods `fallback(By)` and `fallback(String, By)`, use a nested `locator` object; an optional single `args` value is the custom source label.
+
+### Preferred execution path inside the QATRA Engine repository
+
+Write temporary bridge input/output under `target/qatra-generate-test/` so advisor probes never become production source files. Then invoke the explicit non-default TestNG runner:
+
+```text
+mvn -B -ntp -pl qatra-web -am test \
+  -Dtest=QatraGenerateTestAdvisorBridgeRunner \
+  -Dqatra.locator.advisor.spec=<spec-json-path> \
+  -Dqatra.locator.advisor.output=<result-json-path> \
+  -Dsurefire.failIfNoSpecifiedTests=false
+```
+
+`QatraGenerateTestAdvisorBridgeRunner` intentionally does not end with `Test`, so normal suite discovery does not run it. It exists only as a convenient Maven execution entry point. The actual bridge is in qatra-web main code and ships with QATRA, so another repository may invoke it through its own established Java execution mechanism instead of copying advisor rules.
+
+### Bridge result contract
+
+Read the emitted JSON before finalizing a proposed locator. Important fields are:
+
+```text
+score
+riskLevel
+issueCodes
+issues
+strengths
+recommendations
+candidateNotes
+suggestedStableLocator
+hasDurableSignal
+requiresLocatorRewrite
+needsStableDataTestId
+actionItems
+todoComment
+```
+
+Interpret the generation-specific fields as follows:
+
+- `requiresLocatorRewrite=true`: do not freeze the proposed chain yet. Rewrite it before generation. If a durable fallback already exists, prefer promoting that candidate to primary rather than asking developers for a new attribute unnecessarily.
+- `needsStableDataTestId=true`: the proposed chain has weak primary evidence and no durable id/test/accessibility/component signal. Surface **NEEDS STABLE `data-testid`** and preserve the bridge's `todoComment` in generated Java. Do not silently substitute a brittle XPath.
+- `hasDurableSignal=true`: the chain contains a stable id/name/test attribute or explicit accessibility/component-label signal. This does not automatically make a weak primary acceptable; `requiresLocatorRewrite` may still require promoting the durable candidate.
+
+Arabic semantic-action and visible-text fallbacks do **not** count as durable accessibility evidence merely because their generated XPath internally checks attributes such as `aria-label` or `role`. Their business evidence is still localized text, so a text-only primary is not accidentally upgraded into a stable locator.
+
 ### Advisor execution rule
 
-If the current tooling context can compile or otherwise execute the relevant QATRA Java code safely, run `analyzeProactively(...)` against the proposed locator or full locator chain and include the actual score/risk/issues in the plan.
+For every proposed locator chain:
 
-If the current tooling context **cannot execute** `analyzeProactively(...)`, do not invent a score or pretend the advisor ran. Instead:
+1. Prefer executing the Phase 4.y.4 bridge and report the actual advisor score/risk/issues.
+2. If `requiresLocatorRewrite=true`, revise the locator plan and execute the bridge again before presenting the final Step 3 chain when practical.
+3. If `needsStableDataTestId=true`, surface the developer action item and carry the returned TODO into generated code after approval.
+4. If the current tooling context cannot execute QATRA Java/Maven or another valid Java path, do not invent a score. Fall back to the verified issue vocabulary and label the result **advisor-rule inference only**.
 
-1. State explicitly in Step 3 that proactive advisor execution was unavailable in the current tooling context.
-2. Evaluate the proposed locator by reasoning from the advisor's verified issue vocabulary and rules above.
-3. Label those findings as **advisor-rule inference**, not an executed `LocatorAdvisorReport`.
-4. Surface dev action items such as **needs stable `data-testid`** when the known rules indicate fragility.
-
-The absence of an execution bridge is not a reason to bypass locator-quality analysis.
+The inference fallback is a degraded mode, not an excuse to skip locator-quality analysis.
 
 ---
 
@@ -524,9 +604,9 @@ Do not fabricate the value of a system property or environment variable that the
 
 ---
 
-# Step 3 — Propose the dry-run generation plan
+# Step 3 — Propose the pre-generation checkpoint
 
-Present a plan **before writing any test/Page Object code**. In Phase 4.y.1, this is the final step.
+Present the plan **before writing any test/Page Object code**. Phase 4.y.4 still requires explicit user approval at this checkpoint.
 
 Use the following sections.
 
@@ -549,7 +629,7 @@ Provide:
 - Responsibilities of the Page Object.
 - Planned page actions/assertion helpers at a method-name level only.
 
-Do not create the file in 4.y.1.
+Do not create the file until the user approves Step 3.
 
 ## 3. Proposed locator inventory
 
@@ -563,6 +643,7 @@ For every important element, include:
 - Arabic semantic action, if applicable.
 - Expected role/text/accessible name, when source-backed.
 - Locator risk/action item.
+- Executed bridge result when available: score, risk, issue codes, `requiresLocatorRewrite`, and `needsStableDataTestId`.
 
 The proposed chain should show fallback order explicitly.
 
@@ -580,35 +661,42 @@ QatraLocator.primary(By.id("saveBtn"))
 
 Do **not** add `.fallbackArabicAction("save")` after `.semanticArabicAction("save")` for the same action.
 
-If an element lacks stable evidence, state it visibly, for example:
+If the bridge reports `requiresLocatorRewrite=true`, revise the plan before presenting it as generation-ready whenever a safer source-backed candidate exists.
+
+If the bridge reports `needsStableDataTestId=true`, state it visibly, for example:
 
 ```text
-NEEDS STABLE data-testid — source exposes only localized text and a positional DOM relationship.
-Recommended dev attribute: data-testid="cancel-request"
+NEEDS STABLE data-testid — proactive advisor found only weak locator evidence.
+Suggested stable locator: By.cssSelector("[data-testid='cancel-request']")
 ```
 
-A recommended test id is a developer action item, not permission to modify application source in 4.y.1.
+A recommended test id is a developer action item, not permission to modify application source automatically.
 
 ## 4. Locator Quality Advisor status
 
 Use exactly one of these modes:
 
-### Executed
+### Executed through Phase 4.y.4 bridge
 
-If `LocatorQualityAdvisor.analyzeProactively(...)` was actually executed, report:
+Report, per locator:
 
 - score;
 - risk level;
 - issue codes;
 - recommendations;
-- suggested stable locator where relevant.
+- suggested stable locator where relevant;
+- `requiresLocatorRewrite`;
+- `needsStableDataTestId`;
+- action items returned by the bridge.
+
+Do not claim the bridge executed merely because the bridge class exists. The actual Maven/Java invocation must have completed and produced the result JSON.
 
 ### Advisor-rule inference only
 
-If it could not be executed in the current tooling context, say so explicitly, for example:
+If execution is unavailable in the current tooling context, say so explicitly, for example:
 
 ```text
-LocatorQualityAdvisor execution: unavailable in the current tooling context.
+Locator Quality Advisor execution: unavailable in the current tooling context.
 Assessment below is inferred from QATRA's verified proactive issue vocabulary; no score is claimed.
 ```
 
@@ -622,7 +710,7 @@ Separate:
 - Arabic/RTL variants.
 - Edge-case candidates.
 
-For each candidate, state why the source suggests it and leave it selectable in/out for the user.
+For each edge-case candidate, state why the source makes it realistic, what the generated test would assert, and any locator/config risk. Leave candidates selectable in/out until the user approves them.
 
 ## 6. Environment/config inference
 
@@ -638,31 +726,46 @@ List source changes that would improve testability, such as:
 - expose stable semantic role/name;
 - avoid generated-only selectors.
 
-Do not make those changes in Phase 4.y.1.
+Do not make those application-source changes unless the user explicitly asks for them.
 
 ## 8. Generation readiness
 
 End with one of:
 
-- **READY FOR 4.y.2** — enough stable information exists to generate after user review.
-- **READY WITH ACTION ITEMS** — generation is possible, but specified locators remain weaker than desired.
-- **BLOCKED FOR SAFE GENERATION** — critical elements lack sufficient source-backed locator/config/test-framework information.
-
-Do not claim files were generated or validation was run in Phase 4.y.1.
+- **READY FOR GENERATION** — enough stable information exists to generate the approved single-page scope.
+- **READY WITH ACTION ITEMS** — generation is possible, but specified locators or scenarios still have explicit non-blocking actions.
+- **BLOCKED** — critical elements lack sufficient source-backed locator/config/test-framework information for safe generation.
 
 ---
 
-# Phase 4.y.1 hard stop
+# Step 4 — Generate after explicit approval
 
-After presenting Step 3:
+Only after the user approves Step 3:
 
-- Do not write Page Object files.
-- Do not write test classes.
-- Do not modify application markup to add test ids.
-- Do not modify QATRA configuration.
-- Do not claim compile/test validation has succeeded.
+1. Generate the approved Page Object and test class for the single-page/component scope.
+2. Preserve the repository's real constructor/test-framework/Page Object conventions.
+3. Use only verified `QatraLocator` APIs.
+4. Do not silently add unapproved edge-case scenarios.
+5. Do not modify application markup or QATRA configuration merely to make generation easier.
+6. When a locator's executed/inferred result is **NEEDS STABLE `data-testid`**, preserve a visible comment in generated source instead of silently emitting a brittle XPath:
 
-Actual source generation, manual review enforcement, and compile/locator validation belong to later phases, beginning with Phase 4.y.2.
+```java
+// TODO: NEEDS STABLE data-testid — Locator Quality Advisor found only weak locator evidence.
+// Suggested stable locator: By.cssSelector("[data-testid='cancel-request']")
+```
+
+The exact suggestion should come from the executed bridge when available. A TODO is not permission to fabricate an attribute that the application does not currently expose.
+
+## Phase 4.y.4 validation boundary
+
+Phase 4.y.4 does not yet provide the Phase 4.y.5 `qatra check`-equivalent validation command.
+
+After generation:
+
+- run the repository's existing compile/test command if the tooling context supports it and report the actual result;
+- otherwise perform an explicit source/API review and state that compilation was not executed;
+- never report a passing build/test without a real successful command;
+- keep future Phase 4.y.5 validation work separate from locator-advisor execution.
 
 ---
 
